@@ -27,7 +27,7 @@
 
 ## 脚本做什么
 
-`wecom_shadow_window_close.py` 会：
+`wecom_wine_shadow_fix.py` 会：
 
 - 监听 X 属性 / 映射相关事件（并做短周期兜底轮询）
 - 识别并 **unmap** 企业微信阴影窗
@@ -52,8 +52,8 @@ sudo apt install python3-xlib
 ## 快速使用
 
 ```bash
-chmod +x wecom_shadow_window_close.py
-./wecom_shadow_window_close.py
+chmod +x wecom_wine_shadow_fix.py
+./wecom_wine_shadow_fix.py
 ```
 
 建议用 systemd 用户服务常驻（按本机路径与显示环境修改）：
@@ -65,7 +65,7 @@ After=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/python3 /path/to/wecom_shadow_window_close.py
+ExecStart=/usr/bin/python3 /path/to/wecom_wine_shadow_fix.py
 Restart=on-failure
 RestartSec=5
 Environment=DISPLAY=:0
