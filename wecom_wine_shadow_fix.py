@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""企业微信 Wine 阴影窗清理。
+"""企业微信 Wine 窗口层级修复（针对 XFCE + X11）。
 
-根因：Alt+Tab 失焦时 Wine 会把无标题阴影 Dialog 重新 map，并叠在新焦点窗口之上；
-同时 xfwm 的 cycle_raise=false 不会抬升新窗口。本脚本监听 X 事件，立刻 unmap 阴影，
-并在焦点离开企业微信时 lower 其主窗口。
+问题：
+1) Alt+Tab 后 Wine 阴影 Dialog 会重新 map 并压住新焦点窗口；
+2) 若直接 unmap 阴影，主窗口常残留在最上层，看起来像透明遮罩；
+3) 仅 lower 到当前焦点之下时，企业微信仍会盖住其它更早的窗口。
 
-当前针对 XFCE（xfwm4）+ X11 环境验证。
+策略：
+- 企业微信拥有焦点：取消 BELOW，不拆阴影。
+- 焦点离开：给主窗/阴影加上 _NET_WM_STATE_BELOW（沉底）；
+  若阴影仍异常置顶，再 unmap 阴影。
 """
 
 from __future__ import annotations
@@ -16,10 +20,15 @@ import time
 
 from Xlib import X, display
 from Xlib.error import BadWindow, DisplayConnectionError
+from Xlib.protocol import event
 
 KNOWN_WIDTHS = {640, 476, 560, 320, 232}
 SHADOW_PAD_MAX = 80
 POLL_WHEN_IDLE = 0.15
+
+# _NET_WM_STATE action
+_NET_WM_STATE_REMOVE = 0
+_NET_WM_STATE_ADD = 1
 
 
 def ensure_xauth() -> None:
@@ -100,7 +109,6 @@ def is_shadow(width: int, height: int, main: tuple[int, int] | None) -> bool:
 
 
 def client_windows(dpy, net_client_atom):
-    """用 _NET_CLIENT_LIST，避免 WM reparent 后扫不到真实客户窗。"""
     root = dpy.screen().root
     try:
         prop = root.get_full_property(net_client_atom, X.AnyPropertyType)
@@ -117,12 +125,44 @@ def client_windows(dpy, net_client_atom):
     return wins
 
 
+def walk_wxwork(dpy, root):
+    found = []
+
+    def walk(win):
+        try:
+            if is_wxwork(win):
+                found.append(win)
+        except BadWindow:
+            return
+        try:
+            children = win.query_tree().children
+        except BadWindow:
+            return
+        for ch in children:
+            walk(ch)
+
+    walk(root)
+    return found
+
+
 def collect_wx_windows(dpy, net_client_atom, net_wm_name, utf8):
+    seen = set()
+    wins = []
+    for win in client_windows(dpy, net_client_atom) + walk_wxwork(
+        dpy, dpy.screen().root
+    ):
+        try:
+            wid = int(win.id)
+        except BadWindow:
+            continue
+        if wid in seen:
+            continue
+        seen.add(wid)
+        wins.append(win)
+
     mains = []
     nameless = []
-    for win in client_windows(dpy, net_client_atom):
-        if not is_wxwork(win):
-            continue
+    for win in wins:
         geom = get_geom(win)
         if not geom:
             continue
@@ -132,23 +172,26 @@ def collect_wx_windows(dpy, net_client_atom, net_wm_name, utf8):
         elif not name:
             nameless.append((win, geom))
 
-    # 标题解码失败时：取面积最大的可见大窗当主窗
     if not mains:
         sized = []
-        for win in client_windows(dpy, net_client_atom):
-            if not is_wxwork(win) or not is_viewable(win):
+        for win in wins:
+            if not is_viewable(win):
                 continue
             geom = get_geom(win)
             if not geom:
                 continue
             w, h = geom
             if w >= 400 and h >= 400:
+                name = get_window_name(dpy, win, net_wm_name, utf8)
+                if name and name != "企业微信":
+                    continue
                 sized.append((win, geom, w * h))
         if sized:
             sized.sort(key=lambda x: x[2], reverse=True)
             mains = [(sized[0][0], sized[0][1])]
             for win, geom, _ in sized[1:]:
-                nameless.append((win, geom))
+                if get_window_name(dpy, win, net_wm_name, utf8) == "":
+                    nameless.append((win, geom))
 
     main_size = mains[0][1] if mains else None
     main_wins = [w for w, _ in mains if is_viewable(w)]
@@ -201,6 +244,32 @@ def lower_win(win) -> None:
         pass
 
 
+def set_below_state(dpy, win, enable: bool, atoms) -> None:
+    """通过 EWMH 请求加减 _NET_WM_STATE_BELOW。"""
+    root = dpy.screen().root
+    net_wm_state, net_wm_state_below = atoms
+    try:
+        ev = event.ClientMessage(
+            window=win,
+            client_type=net_wm_state,
+            data=(
+                32,
+                [
+                    _NET_WM_STATE_ADD if enable else _NET_WM_STATE_REMOVE,
+                    net_wm_state_below,
+                    0,
+                    1,  # source indication: application
+                    0,
+                ],
+            ),
+        )
+        mask = X.SubstructureRedirectMask | X.SubstructureNotifyMask
+        root.send_event(ev, event_mask=mask)
+        dpy.flush()
+    except BadWindow:
+        pass
+
+
 def wxwork_running() -> bool:
     try:
         subprocess.check_output(["pgrep", "-f", r"WXWork\.exe"], text=True)
@@ -211,48 +280,69 @@ def wxwork_running() -> bool:
         return bool(os.popen("ps -ef | grep '[W]XWork.exe'").read().strip())
 
 
+def above_active(order: list[int], active_id: int, wid: int) -> bool:
+    if active_id not in order:
+        return True
+    if wid not in order:
+        return True
+    return order.index(wid) > order.index(active_id)
+
+
 def fix_once(dpy, atoms) -> None:
     if not wxwork_running():
         return
 
-    net_client, net_active, net_stacking, net_wm_name, utf8 = atoms
+    (
+        net_client,
+        net_active,
+        net_stacking,
+        net_wm_name,
+        utf8,
+        net_wm_state,
+        net_wm_state_below,
+    ) = atoms
     main_wins, shadows, _main_size = collect_wx_windows(
         dpy, net_client, net_wm_name, utf8
     )
-    for win in shadows:
-        unmap_win(win)
 
     active = active_window(dpy, net_active)
-    if active is None or is_wxwork(active):
+    if active is None:
         return
 
+    state_atoms = (net_wm_state, net_wm_state_below)
+
+    # 焦点在企业微信：取消沉底，保留阴影
+    if is_wxwork(active):
+        for win in main_wins + shadows:
+            set_below_state(dpy, win, False, state_atoms)
+        return
+
+    # 焦点离开：主窗沉底，避免“透明残影”盖住其它应用
+    for win in main_wins:
+        set_below_state(dpy, win, True, state_atoms)
+        lower_win(win)
+
+    # 阴影：先沉底/lower；若仍压在当前焦点上再 unmap
     order = stacking_ids(dpy, net_stacking)
     try:
         active_id = int(active.id)
     except BadWindow:
         return
-    if active_id not in order:
-        return
-    active_idx = order.index(active_id)
 
-    # 主窗 + 仍可见的无标题 wxwork 窗，只要叠在当前焦点之上就按下
-    to_lower = list(main_wins)
-    for win in client_windows(dpy, net_client):
-        if not is_wxwork(win) or not is_viewable(win):
-            continue
-        if win in to_lower:
-            continue
-        name = get_window_name(dpy, win, net_wm_name, utf8)
-        if not name:
-            to_lower.append(win)
+    for win in shadows:
+        set_below_state(dpy, win, True, state_atoms)
+        lower_win(win)
 
-    for win in to_lower:
+    order = stacking_ids(dpy, net_stacking)
+    for win in shadows:
+        if not is_viewable(win):
+            continue
         try:
             wid = int(win.id)
         except BadWindow:
             continue
-        if wid in order and order.index(wid) > active_idx:
-            lower_win(win)
+        if above_active(order, active_id, wid):
+            unmap_win(win)
 
 
 def watch_window(win) -> None:
@@ -271,7 +361,6 @@ def main() -> None:
         except DisplayConnectionError:
             time.sleep(1)
 
-    # 窗口快速销毁时的 BadWindow 属预期，不要刷 journal
     dpy.set_error_handler(lambda *args, **kwargs: None)
 
     root = dpy.screen().root
@@ -280,7 +369,17 @@ def main() -> None:
     net_client = dpy.intern_atom("_NET_CLIENT_LIST")
     net_wm_name = dpy.intern_atom("_NET_WM_NAME")
     utf8 = dpy.intern_atom("UTF8_STRING")
-    atoms = (net_client, net_active, net_stacking, net_wm_name, utf8)
+    net_wm_state = dpy.intern_atom("_NET_WM_STATE")
+    net_wm_state_below = dpy.intern_atom("_NET_WM_STATE_BELOW")
+    atoms = (
+        net_client,
+        net_active,
+        net_stacking,
+        net_wm_name,
+        utf8,
+        net_wm_state,
+        net_wm_state_below,
+    )
 
     root.change_attributes(
         event_mask=X.PropertyChangeMask | X.SubstructureNotifyMask

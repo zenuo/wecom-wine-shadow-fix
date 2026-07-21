@@ -27,11 +27,12 @@
 
 ## 脚本做什么
 
-`wecom_wine_shadow_fix.py` 会：
+`wecom_wine_shadow_fix.py`（本机服务也可指向同逻辑的 `wecom_shadow_window_close.py`）会：
 
 - 监听 X 属性 / 映射相关事件（并做短周期兜底轮询）
-- 识别并 **unmap** 企业微信阴影窗
-- 当焦点已不在企业微信上时，把仍压在当前窗口之上的微信相关窗 **lower** 下去
+- **企业微信拥有焦点时**：不拆阴影，避免主窗变成透明残影
+- **焦点离开后**：给主窗加上 `_NET_WM_STATE_BELOW` 沉到底层；阴影若仍抢层再 unmap
+
 
 ## 依赖
 
