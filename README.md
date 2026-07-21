@@ -7,6 +7,7 @@
 - **桌面环境：XFCE（xfwm4）**
 - 显示服务器：**X11**（含 LightDM 登录的常见 Fedora / Ubuntu XFCE 配置）
 - 应用：Wine 运行的 Windows 版企业微信（`WXWork.exe` / `wxwork.exe`）
+- 已在该企业微信版本上测试：[WeCom_4.1.28.6005.exe](https://dldir1.qq.com/wework/work_weixin/WeCom_4.1.28.6005.exe)
 
 > 本仓库脚本在 **XFCE + X11** 下验证。其他桌面（GNOME / KDE）或 Wayland 未保证可用；原理类似，但窗口管理与焦点行为可能不同。
 
