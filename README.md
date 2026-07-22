@@ -32,8 +32,8 @@
 
 - 以 X 事件驱动为主（`select` 等待），企微未运行时约每 3 秒检查一次
 - **企业微信拥有焦点时**：不拆阴影，避免主窗变成透明残影
-- **焦点离开后**：给主窗加上 `_NET_WM_STATE_BELOW` 沉到底层；阴影若仍抢层再 unmap
-- 优先用 `_NET_CLIENT_LIST`，避免高频全窗口树扫描；状态未变时不重复发 BELOW 请求
+- **焦点离开后**：给主窗加上 `_NET_WM_STATE_BELOW` 沉到底层；**阴影窗一律 unmap**（避免透明残影）
+- 优先用 `_NET_CLIENT_LIST` + root 直系子窗（覆盖 override-redirect）；状态未变时不重复发 BELOW 请求
 
 
 ## 依赖
