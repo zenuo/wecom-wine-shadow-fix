@@ -30,9 +30,10 @@
 
 `wecom_wine_shadow_fix.py`（本机服务也可指向同逻辑的 `wecom_shadow_window_close.py`）会：
 
-- 监听 X 属性 / 映射相关事件（并做短周期兜底轮询）
+- 以 X 事件驱动为主（`select` 等待），企微未运行时约每 3 秒检查一次
 - **企业微信拥有焦点时**：不拆阴影，避免主窗变成透明残影
 - **焦点离开后**：给主窗加上 `_NET_WM_STATE_BELOW` 沉到底层；阴影若仍抢层再 unmap
+- 优先用 `_NET_CLIENT_LIST`，避免高频全窗口树扫描；状态未变时不重复发 BELOW 请求
 
 
 ## 依赖
