@@ -20,12 +20,14 @@ SHADOW_PAD_MAX = 80
 
 # 企微未运行时的检查间隔
 IDLE_NO_WX_SEC = 3.0
-# 企微运行中、无事件时的兜底检查间隔（仅防漏，不再 0.15s 狂扫）
+# 企微运行中、无事件时的兜底检查间隔
 IDLE_WITH_WX_SEC = 1.0
 # pgrep 结果缓存
 WX_RUNNING_CACHE_SEC = 1.5
 # 全树扫描最少间隔（仅当 client list 找不到主窗时才用）
 TREE_WALK_MIN_SEC = 5.0
+# 事件风暴时的最小处理间隔
+FIX_DEBOUNCE_SEC = 0.05
 
 _NET_WM_STATE_REMOVE = 0
 _NET_WM_STATE_ADD = 1
@@ -61,6 +63,7 @@ class Fixer:
         self._wx_running_cached = False
         self._wx_running_checked_at = 0.0
         self._tree_walk_at = 0.0
+        self._last_fix_at = 0.0
         # window_id -> want_below
         self._below_desired: dict[int, bool] = {}
 
@@ -198,16 +201,30 @@ class Fixer:
         walk(self.root)
         return found
 
+    def root_children_wxwork(self):
+        """只扫 root 直系子窗口：覆盖 override-redirect 阴影/标题条，比全树便宜。"""
+        try:
+            children = self.root.query_tree().children
+        except BadWindow:
+            return []
+        found = []
+        for win in children:
+            if self.is_wxwork(win):
+                found.append(win)
+        return found
+
     def collect_wx_windows(self):
-        # 优先只用 _NET_CLIENT_LIST（轻量）；找不到主窗时才偶发全树扫描
+        # client list + root 直系子窗（抓 override-redirect）；找不到主窗才偶发全树
         wins = []
         seen: set[int] = set()
-        for win in self.client_windows():
+        for win in self.client_windows() + self.root_children_wxwork():
             if not self.is_wxwork(win):
                 continue
             try:
                 wid = int(win.id)
             except BadWindow:
+                continue
+            if wid in seen:
                 continue
             seen.add(wid)
             wins.append(win)
@@ -264,12 +281,21 @@ class Fixer:
 
         main_size = mains[0][1] if mains else None
         main_wins = [w for w, _ in mains if self.is_viewable(w)]
-        shadows = [
-            w
-            for w, geom in nameless
-            if self.is_viewable(w)
-            and self.is_shadow(geom[0], geom[1], main_size)
-        ]
+        shadows = []
+        shadow_ids: set[int] = set()
+        for w, geom in nameless:
+            if not self.is_viewable(w):
+                continue
+            if not self.is_shadow(geom[0], geom[1], main_size):
+                continue
+            try:
+                wid = int(w.id)
+            except BadWindow:
+                continue
+            if wid in shadow_ids:
+                continue
+            shadow_ids.add(wid)
+            shadows.append(w)
         return main_wins, shadows
 
     def active_window(self):
@@ -364,33 +390,18 @@ class Fixer:
             return
 
         if self.is_wxwork(active):
-            for win in main_wins + shadows:
+            # 前台：取消沉底，保留阴影装饰
+            for win in main_wins:
                 self.set_below_state(win, False)
             return
 
+        # 后台：主窗沉底；阴影一律 unmap（仅 BELOW 仍会留下透明残影）
         for win in main_wins:
             self.set_below_state(win, True)
             self.lower_win(win)
 
-        order = self.stacking_ids()
-        try:
-            active_id = int(active.id)
-        except BadWindow:
-            return
-
         for win in shadows:
-            self.set_below_state(win, True)
-            self.lower_win(win)
-
-        order = self.stacking_ids()
-        for win in shadows:
-            if not self.is_viewable(win):
-                continue
-            try:
-                wid = int(win.id)
-            except BadWindow:
-                continue
-            if self.above_active(order, active_id, wid):
+            if self.is_viewable(win):
                 self.unmap_win(win)
 
     def drain_events(self) -> bool:
@@ -404,15 +415,16 @@ class Fixer:
                 self.net_client,
             ):
                 need_fix = True
-            # Map/Create 只标记需要检查，不再给每个新窗挂 StructureNotify
-            # （挂太多监听会放大事件风暴）
-            elif ev.type in (X.MapNotify, X.CreateNotify):
+            elif ev.type == X.MapNotify:
+                # Wine 失焦时常 remap 阴影；必须立刻处理
                 need_fix = True
         return need_fix
 
     def run(self) -> None:
-        self.root.change_attributes(event_mask=X.PropertyChangeMask)
-        # 只需盯 root 上的 EWMH 属性变化，不必 SubstructureNotify 全量风暴
+        # PropertyChange: 焦点/堆叠；SubstructureNotify: 阴影 remap 的 MapNotify
+        self.root.change_attributes(
+            event_mask=X.PropertyChangeMask | X.SubstructureNotifyMask
+        )
         self.dpy.flush()
 
         last_idle_fix = 0.0
@@ -420,7 +432,6 @@ class Fixer:
             running = self.wxwork_running()
             timeout = IDLE_WITH_WX_SEC if running else IDLE_NO_WX_SEC
 
-            # 事件驱动：阻塞等到 X 有数据或超时
             try:
                 select.select([self.xfd], [], [], timeout)
             except (InterruptedError, ValueError):
@@ -429,8 +440,11 @@ class Fixer:
 
             need_fix = self.drain_events()
             now = time.monotonic()
+            if need_fix and now - self._last_fix_at < FIX_DEBOUNCE_SEC:
+                continue
             if need_fix or now - last_idle_fix >= timeout:
                 self.fix_once()
+                self._last_fix_at = now
                 last_idle_fix = now
 
 
